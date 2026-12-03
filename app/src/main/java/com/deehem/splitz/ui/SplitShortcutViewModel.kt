@@ -71,10 +71,21 @@ class SplitShortcutViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    fun updateShortcut(shortcut: SplitShortcut, newName: String, newFolder: String?) {
+    fun updateShortcut(
+        shortcut: SplitShortcut,
+        newName: String,
+        topPkg: String,
+        bottomPkg: String,
+        newFolder: String?
+    ) {
         viewModelScope.launch {
             val normalizedFolder = newFolder?.trim()?.ifEmpty { null }
-            val updated = shortcut.copy(name = newName, folder = normalizedFolder)
+            val updated = shortcut.copy(
+                name = newName,
+                topPackage = topPkg,
+                bottomPackage = bottomPkg,
+                folder = normalizedFolder
+            )
             repository.insertShortcut(updated)
             ShortcutUtils.updatePinnedShortcut(getApplication(), updated)
         }

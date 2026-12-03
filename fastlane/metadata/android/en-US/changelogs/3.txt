@@ -1,0 +1,5 @@
+Splitz 1.0.2
+
+- Edit a shortcut to change its name, folder, top app and bottom app in one screen
+- The edit screen opens pre-filled, like the add shortcut screen
+- Pinned launcher shortcuts update with the new apps and name

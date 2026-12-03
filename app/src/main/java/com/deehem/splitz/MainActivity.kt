@@ -43,9 +43,11 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import coil.compose.rememberAsyncImagePainter
 import com.deehem.splitz.data.AppInfo
 import com.deehem.splitz.data.SplitShortcut
@@ -82,6 +84,13 @@ class MainActivity : ComponentActivity() {
                     }
                     composable("create") {
                         CreateShortcutScreen(navController, viewModel)
+                    }
+                    composable(
+                        "edit/{shortcutId}",
+                        arguments = listOf(navArgument("shortcutId") { type = NavType.LongType })
+                    ) { backStackEntry ->
+                        val shortcutId = backStackEntry.arguments?.getLong("shortcutId")
+                        CreateShortcutScreen(navController, viewModel, editingShortcutId = shortcutId)
                     }
                 }
             }
@@ -270,11 +279,6 @@ fun HomeScreen(
     val prefs = remember { context.getSharedPreferences("splitz_ui_prefs", Context.MODE_PRIVATE) }
     var dismissedBatteryPrompt by remember { mutableStateOf(prefs.getBoolean("battery_prompt_dismissed", false)) }
 
-    // Edit Shortcut Dialog State (Name + Folder)
-    var editingShortcut by remember { mutableStateOf<SplitShortcut?>(null) }
-    var editNameText by remember { mutableStateOf("") }
-    var editFolderText by remember { mutableStateOf("") }
-
     // Delete Shortcut Confirmation Dialog State
     var deletingShortcut by remember { mutableStateOf<SplitShortcut?>(null) }
 
@@ -313,11 +317,6 @@ fun HomeScreen(
         }
     }
 
-    // Extract unique existing folder names
-    val existingFolders = remember(shortcuts) {
-        shortcuts.mapNotNull { it.folder?.trim()?.ifEmpty { null } }.distinct().sorted()
-    }
-
     // Group shortcuts by folder (null / blank -> "Uncategorized")
     val groupedShortcuts = remember(shortcuts) {
         val groups = shortcuts.groupBy { it.folder?.trim()?.ifEmpty { null } ?: "Uncategorized" }
@@ -330,81 +329,6 @@ fun HomeScreen(
             }
         }
         sortedKeys.map { key -> key to (groups[key] ?: emptyList()) }
-    }
-
-    // Rename / Edit Shortcut Dialog
-    if (editingShortcut != null) {
-        AlertDialog(
-            onDismissRequest = { editingShortcut = null },
-            title = { Text("Edit Shortcut") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
-                        value = editNameText,
-                        onValueChange = { editNameText = it },
-                        label = { Text("Shortcut Name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = editFolderText,
-                        onValueChange = { editFolderText = it },
-                        label = { Text("Folder / Category (Optional)") },
-                        placeholder = { Text("e.g. Work, Social, Uncategorized") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (existingFolders.isNotEmpty()) {
-                        Text(
-                            "Choose Existing Folder:",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            item {
-                                FilterChip(
-                                    selected = editFolderText.isBlank(),
-                                    onClick = { editFolderText = "" },
-                                    label = { Text("Uncategorized") }
-                                )
-                            }
-                            items(existingFolders) { folder ->
-                                FilterChip(
-                                    selected = editFolderText.equals(folder, ignoreCase = true),
-                                    onClick = { editFolderText = folder },
-                                    label = { Text(folder) }
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (editNameText.isNotBlank()) {
-                            viewModel.updateShortcut(
-                                shortcut = editingShortcut!!,
-                                newName = editNameText.trim(),
-                                newFolder = editFolderText.trim().ifEmpty { null }
-                            )
-                            editingShortcut = null
-                        } else {
-                            Toast.makeText(context, "Name cannot be empty", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                ) {
-                    Text("Save")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingShortcut = null }) {
-                    Text("Cancel")
-                }
-            }
-        )
     }
 
     // Delete Shortcut Confirmation Dialog
@@ -750,11 +674,7 @@ fun HomeScreen(
                                 ShortcutItem(
                                     shortcut = shortcut,
                                     onLaunch = { onLaunchPair(shortcut.topPackage, shortcut.bottomPackage) },
-                                    onEdit = {
-                                        editingShortcut = shortcut
-                                        editNameText = shortcut.name
-                                        editFolderText = shortcut.folder ?: ""
-                                    },
+                                    onEdit = { navController.navigate("edit/${shortcut.id}") },
                                     onDelete = { deletingShortcut = shortcut },
                                     onPin = { ShortcutUtils.createPinnedShortcut(context, shortcut) }
                                 )
@@ -995,7 +915,11 @@ fun ShortcutItem(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CreateShortcutScreen(navController: NavController, viewModel: SplitShortcutViewModel) {
+fun CreateShortcutScreen(
+    navController: NavController,
+    viewModel: SplitShortcutViewModel,
+    editingShortcutId: Long? = null
+) {
     var name by remember { mutableStateOf("") }
     var folder by remember { mutableStateOf("") }
     var topApp by remember { mutableStateOf<AppInfo?>(null) }
@@ -1005,6 +929,39 @@ fun CreateShortcutScreen(navController: NavController, viewModel: SplitShortcutV
     val allApps by viewModel.installedApps.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val allShortcuts by viewModel.allShortcuts.collectAsState(initial = emptyList())
+
+    val context = LocalContext.current
+
+    val editingShortcut = remember(editingShortcutId, allShortcuts) {
+        editingShortcutId?.let { id -> allShortcuts.firstOrNull { it.id == id } }
+    }
+
+    fun resolveApp(pkg: String): AppInfo {
+        allApps.firstOrNull { it.packageName == pkg }?.let { return it }
+        val pm = context.packageManager
+        return try {
+            val appInfo = pm.getApplicationInfo(pkg, 0)
+            AppInfo(pkg, pm.getApplicationLabel(appInfo).toString(), pm.getApplicationIcon(appInfo))
+        } catch (e: Exception) {
+            // App is no longer installed: keep the package so it can be replaced in the editor
+            AppInfo(pkg, pkg, null)
+        }
+    }
+
+    var isPrefilled by remember(editingShortcutId) { mutableStateOf(false) }
+    LaunchedEffect(editingShortcut) {
+        val target = editingShortcut
+        if (target != null && !isPrefilled) {
+            name = target.name
+            folder = target.folder ?: ""
+            topApp = resolveApp(target.topPackage)
+            bottomApp = resolveApp(target.bottomPackage)
+            isPrefilled = true
+        }
+    }
+
+    val canSave = topApp != null && bottomApp != null && name.isNotBlank() &&
+        (editingShortcutId == null || editingShortcut != null)
 
     val existingFolders = remember(allShortcuts) {
         allShortcuts.mapNotNull { it.folder?.trim()?.ifEmpty { null } }.distinct().sorted()
@@ -1024,23 +981,33 @@ fun CreateShortcutScreen(navController: NavController, viewModel: SplitShortcutV
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("New Shortcut") },
+                title = { Text(if (editingShortcutId != null) "Edit Shortcut" else "New Shortcut") },
                 navigationIcon = {
                     IconButton(onClick = { navController.popBackStack() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
-                    if (topApp != null && bottomApp != null && name.isNotBlank()) {
+                    if (canSave) {
                         IconButton(onClick = {
-                            viewModel.saveShortcut(
-                                name = name.trim(),
-                                topPkg = topApp!!.packageName,
-                                bottomPkg = bottomApp!!.packageName,
-                                folder = folder.trim().ifEmpty { null }
-                            ) {
-                                navController.popBackStack()
+                            val target = editingShortcut
+                            if (target != null) {
+                                viewModel.updateShortcut(
+                                    shortcut = target,
+                                    newName = name.trim(),
+                                    topPkg = topApp!!.packageName,
+                                    bottomPkg = bottomApp!!.packageName,
+                                    newFolder = folder.trim().ifEmpty { null }
+                                )
+                            } else {
+                                viewModel.saveShortcut(
+                                    name = name.trim(),
+                                    topPkg = topApp!!.packageName,
+                                    bottomPkg = bottomApp!!.packageName,
+                                    folder = folder.trim().ifEmpty { null }
+                                ) { }
                             }
+                            navController.popBackStack()
                         }) {
                             Icon(Icons.Default.Check, contentDescription = "Save")
                         }

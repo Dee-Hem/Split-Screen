@@ -1,17 +1,40 @@
 name: Build & Release Signed APK
 
+# F-Droid picks a new build up from two places only:
+#   1. app/build.gradle.kts -> versionCode must be higher than the previous release
+#   2. a git tag matching versionName (e.g. v1.0.2) that points at that commit
+# So this workflow refuses to release a version that was not bumped, creates the
+# tag itself, and makes sure the Fastlane changelog for the new versionCode exists
+# before tagging. F-Droid metadata (fdroiddata) should use:
+#   UpdateCheckMode: Tags  (regex v?[0-9.]+)
+#   AutoUpdateMode: Version
+#   CurrentVersion: <versionName>
+
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 jobs:
-  build:
+  release:
+    # Skip the follow-up run created when this workflow commits a missing
+    # Fastlane changelog back to main.
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -20,27 +43,212 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
-      - name: Make Gradlew Executable
-        run: chmod +x ./gradlew
+      - name: Read app version from build.gradle.kts
+        id: version
+        run: |
+          set -euo pipefail
+          NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n1)
+          CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -n1)
+          if [ -z "$NAME" ] || [ -z "$CODE" ]; then
+            echo "::error::Could not read versionName/versionCode from app/build.gradle.kts"
+            exit 1
+          fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Current app version: $NAME (versionCode $CODE)"
+
+      - name: Compare with last released version
+        id: state
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          set -euo pipefail
+          PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n1 || true)
+          echo "previous_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Last release tag: ${PREV_TAG:-<none>}"
+
+          if [ "v$VERSION_NAME" = "$PREV_TAG" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::v$VERSION_NAME is already released. Bump versionCode/versionName in app/build.gradle.kts to publish a new build."
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          PREV_CODE=""
+          if [ -n "$PREV_TAG" ]; then
+            PREV_CODE=$(git show "$PREV_TAG:app/build.gradle.kts" | grep -oP 'versionCode\s*=\s*\K[0-9]+' | head -n1 || true)
+            echo "version_code_at_previous_tag=$PREV_CODE" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "$PREV_CODE" ] && [ "$VERSION_CODE" -le "$PREV_CODE" ]; then
+            echo "::error::versionCode $VERSION_CODE is not greater than the released versionCode $PREV_CODE ($PREV_TAG). F-Droid only picks up builds with a higher versionCode."
+            exit 1
+          fi
+
+      - name: Ensure Fastlane changelog for this versionCode
+        if: steps.state.outputs.skip != 'true'
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          PREV_TAG: ${{ steps.state.outputs.previous_tag }}
+        run: |
+          set -euo pipefail
+          CHANGELOG_DIR=fastlane/metadata/android/en-US/changelogs
+          CHANGELOG_FILE="$CHANGELOG_DIR/$VERSION_CODE.txt"
+
+          if [ -f "$CHANGELOG_FILE" ]; then
+            echo "Changelog already present: $CHANGELOG_FILE"
+            exit 0
+          fi
+
+          mkdir -p "$CHANGELOG_DIR"
+          if [ -n "$PREV_TAG" ]; then RANGE="$PREV_TAG..HEAD"; else RANGE="HEAD"; fi
+          {
+            echo "Splitz $VERSION_NAME"
+            echo
+            git log "$RANGE" --no-merges --pretty=format:'- %s' \
+              | grep -v '\[skip ci\]' | head -n 8 | cut -c1-120 || true
+          } > "$CHANGELOG_FILE"
+          # F-Droid truncates long changelogs, keep it short and plain text.
+          head -c 500 "$CHANGELOG_FILE" > "$CHANGELOG_FILE.tmp"
+          mv "$CHANGELOG_FILE.tmp" "$CHANGELOG_FILE"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$CHANGELOG_FILE"
+          git commit -m "chore: add Fastlane changelog for $VERSION_NAME (versionCode $VERSION_CODE) [skip ci]"
+          git push origin HEAD:main
+          echo "::notice::Added $CHANGELOG_FILE so F-Droid shows release notes for this version."
 
       - name: Decode Keystore
+        if: steps.state.outputs.skip != 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
-          echo "${{ secrets.SIGNING_KEY }}" | base64 --decode > app/release-upload-key.jks
+          set -euo pipefail
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::SIGNING_KEY secret is missing"
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEY" | base64 --decode > app/release-upload-key.jks
+          test -s app/release-upload-key.jks
+
+      - name: Verify signing key
+        if: steps.state.outputs.skip != 'true'
+        env:
+          STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ALIAS }}
+        run: |
+          set -euo pipefail
+          ALIAS="${KEY_ALIAS:-upload}"
+          if ! keytool -list -keystore app/release-upload-key.jks -storepass "$STORE_PASSWORD" -alias "$ALIAS" > /dev/null 2>&1; then
+            echo "::error::Alias '$ALIAS' not found in the keystore. Available aliases:"
+            keytool -list -keystore app/release-upload-key.jks -storepass "$STORE_PASSWORD" | grep -E '^[^,]+,' || true
+            exit 1
+          fi
 
       - name: Build Signed Release APK
+        if: steps.state.outputs.skip != 'true'
         env:
-          SIGNING_KEY_ALIAS: ${{ secrets.ALIAS }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          SIGNING_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEYSTORE_PATH: ${{ github.workspace }}/app/release-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ALIAS }}
         run: |
-          ./gradlew assembleRelease \
-            -Pandroid.injected.signing.store.file=$(pwd)/app/release-upload-key.jks \
-            -Pandroid.injected.signing.store.password=$SIGNING_STORE_PASSWORD \
-            -Pandroid.injected.signing.key.alias=$SIGNING_KEY_ALIAS \
-            -Pandroid.injected.signing.key.password=$SIGNING_KEY_PASSWORD
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: splitz-release-apk
-          path: app/build/outputs/apk/release/*.apk
+      - name: Verify and name the APK
+        if: steps.state.outputs.skip != 'true'
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          test -f "$APK"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
+          "$APKSIGNER" verify --print-certs "$APK"
+          mkdir -p dist
+          cp "$APK" "dist/Splitz-$VERSION_NAME.apk"
+          ( cd dist && sha256sum "Splitz-$VERSION_NAME.apk" > "Splitz-$VERSION_NAME.apk.sha256" )
+          ls -lh dist
+
+      - name: Tag the release
+        if: steps.state.outputs.skip != 'true'
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION_NAME"
+          if git rev-parse "$TAG" > /dev/null 2>&1; then
+            echo "Tag $TAG already exists"
+          else
+            git tag -a "$TAG" -m "Splitz $VERSION_NAME (versionCode $VERSION_CODE)"
+            git push origin "$TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_ENV"
+
+      - name: Write release notes
+        if: steps.state.outputs.skip != 'true'
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          PREV_TAG: ${{ steps.state.outputs.previous_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PREV_TAG" ]; then RANGE="$PREV_TAG..HEAD"; else RANGE="HEAD"; fi
+          {
+            echo "## Splitz $VERSION_NAME"
+            echo
+            echo "versionCode: \`$VERSION_CODE\`"
+            echo
+            echo "### What changed"
+            git log "$RANGE" --no-merges --pretty=format:'- %s' | grep -v '\[skip ci\]' || true
+            echo
+            echo
+            echo "### Files"
+            echo "- Splitz-$VERSION_NAME.apk"
+            echo "- Splitz-$VERSION_NAME.apk.sha256"
+          } > /tmp/release-notes.md
+          cat /tmp/release-notes.md
+
+      - name: Publish GitHub Release
+        if: steps.state.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --title "Splitz ${tag#v}" --notes-file /tmp/release-notes.md
+          fi
+
+      - name: Job summary
+        if: always()
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          PREV_TAG: ${{ steps.state.outputs.previous_tag }}
+          SKIPPED: ${{ steps.state.outputs.skip }}
+        run: |
+          {
+            echo "### Splitz release"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| App version | ${VERSION_NAME:-?} (versionCode ${VERSION_CODE:-?}) |"
+            echo "| Previous release | ${PREV_TAG:-none} |"
+            echo "| Result | $([ "$SKIPPED" = 'true' ] && echo 'skipped (version already released)' || echo 'built and released') |"
+            echo "| Tag | v${VERSION_NAME:-?} |"
+            echo
+            echo "#### Commits since ${PREV_TAG:-the first commit}"
+            if [ -n "$PREV_TAG" ]; then RANGE="$PREV_TAG..HEAD"; else RANGE="HEAD"; fi
+            git log "$RANGE" --no-merges --pretty=format:'- %s' | grep -v '\[skip ci\]' | head -n 20 || true
+            echo
+            echo
+            echo "F-Droid reads \`app/build.gradle.kts\` (versionCode) and the \`v${VERSION_NAME:-?}\` tag, plus \`fastlane/metadata/android/en-US/changelogs/${VERSION_CODE:-?}.txt\`."
+          } >> "$GITHUB_STEP_SUMMARY"
