@@ -9,6 +9,9 @@ name: Build & Release Signed APK
 #   UpdateCheckMode: Tags  (regex v?[0-9.]+)
 #   AutoUpdateMode: Version
 #   CurrentVersion: <versionName>
+#
+# The release asset is always named app-release.apk (and app-release.apk.sha256)
+# so the F-Droid bot can find it at a predictable filename.
 
 on:
   push:
@@ -167,8 +170,6 @@ jobs:
 
       - name: Verify and name the APK
         if: steps.state.outputs.skip != 'true'
-        env:
-          VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
           set -euo pipefail
           APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
@@ -176,8 +177,8 @@ jobs:
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
           "$APKSIGNER" verify --print-certs "$APK"
           mkdir -p dist
-          cp "$APK" "dist/Splitz-$VERSION_NAME.apk"
-          ( cd dist && sha256sum "Splitz-$VERSION_NAME.apk" > "Splitz-$VERSION_NAME.apk.sha256" )
+          cp "$APK" "dist/app-release.apk"
+          ( cd dist && sha256sum "app-release.apk" > "app-release.apk.sha256" )
           ls -lh dist
 
       - name: Tag the release
@@ -215,8 +216,8 @@ jobs:
             echo
             echo
             echo "### Files"
-            echo "- Splitz-$VERSION_NAME.apk"
-            echo "- Splitz-$VERSION_NAME.apk.sha256"
+            echo "- app-release.apk"
+            echo "- app-release.apk.sha256"
           } > /tmp/release-notes.md
           cat /tmp/release-notes.md
 
